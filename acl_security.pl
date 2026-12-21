@@ -16,6 +16,8 @@ print ui_table_row("Pool property administration",
   ui_yesno_radio("upool_properties", $access->{'upool_properties'}));
 print ui_table_row("File system property administration",
   ui_yesno_radio("uzfs_properties", $access->{'uzfs_properties'}));
+print ui_table_row("Roll back datasets to snapshots",
+  ui_yesno_radio("urollback", $access->{'urollback'} // $access->{'uzfs_destroy'}));
 
 }
 
@@ -27,4 +29,5 @@ $access->{'uzfs_destroy'} = $in->{'uzfs_destroy'};
 $access->{'usnap_destroy'} = $in->{'usnap_destroy'};
 $access->{'upool_properties'} = $in->{'upool_properties'};
 $access->{'uzfs_properties'} = $in->{'uzfs_properties'};
+$access->{'urollback'} = $in->{'urollback'} eq '1' ? 1 : 0;
 }
