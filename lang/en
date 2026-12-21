@@ -1,6 +1,6 @@
 index_title=ZFS Manager
 index_root=The root directory is $1.
-index_version=alpha 0.29
+index_version=alpha 0.30
 index_return=pool list
 snapshot_return=snapshot list
 zfs_return=file system list
@@ -30,6 +30,10 @@ send=Send:
 send_desc=Send
 rollback=Rollback:
 rollback_desc=Rollback
+cmd_rollback=Roll back
+cmd_pooldestroy=Destroy pool
+cmd_zfsdestroy=Destroy dataset
+cmd_snpdestroy=Destroy snapshot
 
 status_title=Zpool Status
 
@@ -59,6 +63,7 @@ cmd_vdev=Attempting to
 cmd_promote=Attempting to promote
 cmd_scrub=Attempting to scrub pool
 cmd_upgrade=Attempting to upgrade pool
+cmd_replace=Replacing device
 cmd_export=Attempting to export pool
 cmd_import=Attempting to import pool
 cmd_zfsact=Attempting to 

@@ -188,6 +188,12 @@ sub has_acl_permission
 	return $acl{$flag} =~ /^(?:1|yes|on|true)$/i ? 1 : 0;
 }
 
+sub can_rollback {
+    return 0 if defined $config{'rollback'} && $config{'rollback'} ne '1';
+    return $config{'zfs_properties'} eq '1' && has_acl_permission('uzfs_properties')
+        && has_acl_permission('uzfs_destroy') && has_acl_permission('urollback');
+}
+
 sub require_acl_permission
 {
 	my ($flag, $label) = @_;
@@ -412,7 +418,7 @@ open my $fh, "<", \$list;
 while (my $line =<$fh>)
 {
 	chomp ($line);
-	my @props = split(" ", $line);
+	my @props = split(/\t/, $line, -1);
 	$ct = 1;
 	foreach $prop (split(",", $config{'list_zfs'})) { 
 		$hash{$props[0]}{$prop} = $props[$ct];
@@ -496,22 +502,30 @@ if ($alerts =~ /all pools are healthy/)
 }
 }
 
-#zpool_status($pool)
-sub zpool_status
+sub pool_status_output
 {
 my ($pool)=@_;
-my %status = ();
+local $ENV{LC_ALL} = 'C';
 my $cmdline = "zpool status";
 if (defined $pool && $pool ne "") {
 	$cmdline .= " ".shell_quote($pool);
 }
-my $cmd=`$cmdline`;
+my $output = `$cmdline 2>&1`;
+error(h($output || 'Unable to read pool status')) if $? != 0;
+return $output;
+}
+
+sub zpool_status
+{
+my ($pool, $cmd) = @_;
+my %status;
+$cmd = pool_status_output($pool) unless defined $cmd;
 my @lines = split(/\n/, $cmd);
 
 $status{0}{pool} = $pool;
 my $in_config = 0;
 my $devs = 1;
-my $parent = "pool";
+my @groups;
 
 foreach my $line (@lines) {
     chomp ($line);
@@ -540,11 +554,11 @@ foreach my $line (@lines) {
             $status{0}{read} = $read;
             $status{0}{write} = $write;
             $status{0}{cksum} = $cksum;
-        } elsif ($name =~ /^(mirror|raidz|draid|spare|log|cache|special)/) {
-             $status{$devs} = {name => $name, state => $state, read => $read, write => $write, cksum => $cksum, parent => "pool"};
-             $parent = $devs;
-             $devs++;
         } else {
+             my $indent = length($line) - length($trimmed);
+             pop @groups while @groups && $groups[-1][0] >= $indent;
+             my $parent = @groups ? $groups[-1][1] : 'pool';
+             push @groups, [$indent, $devs] if is_vdev_group($name);
              $status{$devs} = {name => $name, state => $state, read => $read, write => $write, cksum => $cksum, parent => $parent};
              $devs++;
         }
@@ -560,7 +574,8 @@ my $current_pool = undef;
 my $in_config = 0;
 
 # 1. Parse zpool status for Health and RAID level
-my $status_output = `zpool status`;
+my ($status_output) = @_;
+$status_output = pool_status_output() unless defined $status_output;
 
 foreach my $line (split(/\n/, $status_output)) {
     if ($line =~ /^\s*pool:\s*(\S+)/) {
@@ -668,6 +683,7 @@ if (defined $pool && $pool ne "") {
 	$cmd .= " ".shell_quote($pool);
 }
 my $get=`$cmd`;
+return () if $? != 0;
 
 open my $fh, "<", \$get;
 while (my $line =<$fh>)
@@ -736,8 +752,9 @@ sub diff
 my ($snap, $parent) = @_;
 return () if (!defined $snap || $snap eq "");
 my $cmd = "zfs diff -FH ".shell_quote($snap);
-my @array = split("\n", `$cmd`);
-return @array;
+my $output = `$cmd 2>&1`;
+error(h($output || 'Unable to compare snapshot')) if $? != 0;
+return split("\n", $output);
 }
 
 
@@ -1048,6 +1065,68 @@ foreach $key (sort(keys %{$hash{$pool}}))
 	push(@rows, [ $label, h($hash{$pool}{$key}{value}) ]);
 }
 ui_properties_columns("Pool Properties", \@rows);
+return $hash{$pool};
+}
+
+# Read-only discovery. Supplying a pool name to zpool upgrade would modify it.
+sub pool_upgrade_info {
+    my ($pool, $props, $status) = @_;
+    my $unknown = { message => 'Unable to determine pool upgrade status.' };
+    return $unknown unless $props && $pool =~ /\A[A-Za-z][A-Za-z0-9_.-]*\z/;
+    my $version = $props->{version}{value} // '';
+    my @features = grep { /^feature@/ } keys %$props;
+    my $flags = $version eq '5000' || ($version eq '-' && @features);
+    return $unknown unless $flags || $version =~ /^[1-9]\d*$/;
+    my $current = $flags ? 'v5000 (feature flags)' : "v$version";
+    my $compat = $props->{compatibility}{value} // 'off';
+    my $profile = $compat ne 'off' && $compat ne '-';
+    my $latest = { message => "Pool already at $current. No upgrade available." };
+    $unknown->{message} = "Pool at $current. Unable to determine upgrade availability.";
+    return { message => "Pool at $current. Upgrades disabled by legacy compatibility." }
+        if $compat eq 'legacy';
+    return { message => "Pool at $current. Read-only pool." }
+        if ($props->{readonly}{value} // '') eq 'on';
+    return $unknown unless $status->{pool} eq $pool && ($status->{state} // '') =~ /^(ONLINE|DEGRADED)$/;
+    my $recommended = ($status->{action} // '') =~ /\bzpool upgrade\b/;
+    my @disabled = grep { $props->{$_}{value} eq 'disabled' } @features;
+    return $latest if $flags && @features && !@disabled && !$recommended;
+
+    # zpool status applies the configured compatibility profile. The global
+    # upgrade listing can include features outside the profile.
+    if ($flags && $profile) {
+        return { message => "Pool at $current. No upgrade indicated for profile $compat." }
+            unless $recommended;
+        return { available => 1, message => "$current. Enable additional features for profile $compat." };
+    }
+
+    local $ENV{LC_ALL} = 'C';
+    my $list = `zpool upgrade 2>/dev/null`;
+    return $unknown if $? != 0 || !$list;
+    if (!$flags) {
+        my $target = $list =~ /supports ZFS pool feature flags/i ? 5000 :
+                     $list =~ /(?:running|supports) ZFS pool version (\d+)/i ? $1 : undef;
+        return $unknown unless defined $target;
+        return $latest if $target == $version;
+        return $unknown unless $target > $version && $list =~ /^\h*\Q$version\E\h+\Q$pool\E\h*$/m;
+        return $unknown if $profile && !$recommended;
+        my $label = $target == 5000 ? 'v5000 (feature flags)' : "v$target";
+        return { available => 1, message => "$current to $label" };
+    }
+
+    my ($in_table, $selected, @pending);
+    for my $line (split /\n/, $list) {
+        if ($line =~ /^POOL\s+FEATURE\s*$/i) { $in_table = 1; next; }
+        next unless $in_table;
+        if ($line =~ /^(\S+)\s*$/) { $selected = $1 eq $pool; next; }
+        # Features marked (*) require explicit opt-in and are not upgraded.
+        next unless $selected && $line =~ /^\s+([a-zA-Z0-9_]+)\s*$/;
+        my $name = $1;
+        push @pending, $name if ($props->{'feature@'.$name}{value} // '') eq 'disabled';
+    }
+    return { available => 1, message => "$current. New features: ".join(', ', @pending) }
+        if @pending;
+    return $latest if !$recommended && ($in_table || $list =~ /all supported (?:and requested )?features enabled/i);
+    return $unknown;
 }
 
 sub find_parent
@@ -1063,10 +1142,10 @@ return %parent;
 
 sub ui_zpool_list
 {
-my ($pool, $action)=@_;
+my ($pool, $action, $output, $datasets)=@_;
 my %zpool_info = list_zpools($pool);
-my %zfs_info   = list_zfs($pool);
-my %pool_details = get_pool_details();
+my %zfs_info   = $datasets ? %$datasets : list_zfs($pool);
+my %pool_details = get_pool_details($output);
 
 if ($action eq undef) { $action = "status.cgi?pool="; }
 
@@ -1112,8 +1191,8 @@ print ui_columns_end();
 
 sub ui_zfs_list
 {
-my ($zfs, $action, $exclude)=@_;
-my %zfs = list_zfs($zfs);
+my ($zfs, $action, $exclude, $datasets)=@_;
+my %zfs = $datasets ? %$datasets : list_zfs($zfs);
 if (scalar(keys %zfs) == 0 || (scalar(keys %zfs) == 1 && $exclude && exists($zfs{$exclude}))) {
 	# Do not print the table if there is nothing to show (except the excluded parent)
 	return;
@@ -1182,6 +1261,7 @@ foreach $key (sort(keys %{$hash{$zfs}}))
 	push(@rows, [ $label, $value ]);
 }
 ui_properties_columns("Filesystem Properties", \@rows);
+return %hash;
 }
 
 sub ui_properties_columns
@@ -1259,7 +1339,7 @@ if ($can_admin) { print ui_form_end(); }
 sub ui_create_snapshot
 {
 my ($zfs) = @_;
-return '' if !has_acl_permission('uzfs_properties');
+return '' unless $config{'snap_properties'} eq '1' && has_acl_permission('uzfs_properties');
 $rv = ui_form_start('cmd.cgi', 'post')."\n";
 $rv .= ui_csrf_hidden()."\n";
 $rv .= "Create new snapshot based on filesystem: ".h($zfs)."<br />\n";
@@ -1275,6 +1355,7 @@ return $rv;
 sub ui_cmd
 {
 my ($message, $cmd, $timeout) = @_;
+return error("No command configured") unless defined $cmd && length $cmd;
 my $msg_html = h($message);
 my $cmd_html = h($cmd);
 print "$text{'cmd_'.$in{'cmd'}} $msg_html $text{'cmd_with'}<br />\n";
@@ -1301,17 +1382,19 @@ if (!$in{'confirm'}) {
 		($exit, $timed_out, @result) = run_cmd_with_timeout($cmd, $timeout);
 	} else {
 		@result = (`$cmd 2>&1`);
+		$exit = $?;
 	}
 	if ($timed_out) {
 		print "<b>error: </b>Command timed out after ${timeout}s.<br />\n";
 		foreach $key (@result) { print h($key)."<br />\n"; }
-	} elsif ($timeout ? ($exit == 0) : !$result[0]) {
+	} elsif ($exit == 0) {
+		foreach my $line (@result) { print h($line)."<br />\n"; }
 		print "Success! <br />\n";
 		$success = 1;
 	} else	{
 		my $err = $result[0] || "Command failed.";
 		print "<b>error: </b>".h($err)."<br />\n";
-		foreach $key (@result[1..@result]) { print h($key)."<br />\n"; }
+		foreach $key (@result[1..$#result]) { print h($key)."<br />\n"; }
 	}
 	print "<br />";
 	return $success;
@@ -1421,6 +1504,7 @@ sub resolve_glabel
 {
     my ($dev) = @_;
     return $dev unless ($^O eq 'freebsd');
+    $dev =~ s{^/dev/}{};
     
     if (!$glabel_cached) {
         my $out = `glabel status 2>/dev/null`;
@@ -1441,11 +1525,38 @@ sub resolve_glabel
     return $glabel_cache{$dev} || $dev;
 }
 
+sub is_vdev_group {
+    my ($name) = @_;
+    return $name =~ /^(?:logs|cache|spares|special|dedup|(?:mirror|raidz[123]?|draid[\d:a-z]*|spare|replacing|indirect)-\d+)$/i;
+}
+
+sub disk_paths {
+    my ($dev) = @_;
+    return unless defined $dev && length $dev && !is_vdev_group($dev);
+    my $path = resolve_glabel($dev);
+    $path = "/dev/$path" unless $path =~ m{^/};
+    return unless $path =~ m{^/dev/};
+    if ($^O eq 'linux') {
+        if ($dev !~ m{/} && !-e $path) {
+            foreach my $dir (qw(by-id by-path by-partuuid by-uuid)) {
+                next unless -e "/dev/disk/$dir/$dev";
+                $path = "/dev/disk/$dir/$dev";
+                last;
+            }
+        }
+        $path = abs_path($path) || $path if -l $path;
+    }
+    my $disk = $path;
+    $disk =~ s{^(/dev/(?:[a-z]+\d+|nvme\d+n\d+))[ps]\d+[a-h]?$}{$1};
+    $disk =~ s{^(/dev/(?:sd|vd|xvd|hd)[a-z]+)\d+$}{$1} if $^O eq 'linux';
+    return ($path, $disk);
+}
+
 sub get_disk_label
 {
 my ($dev, $dev_path) = @_;
 return "-" if (!defined($dev) || $dev eq "");
-return "-" if ($dev =~ /mirror|raidz|draid|spare|log|cache|special/);
+return "-" if is_vdev_group($dev);
 
 my $label = "-";
 
@@ -1454,7 +1565,7 @@ if ($^O eq 'linux') {
     my $out = `$cmd`;
     if ($out =~ /PARTLABEL="([^"]*)"/ && defined $1 && $1 ne '') {
         $label = $1;
-    } elsif ($out =~ /LABEL="([^"]*)"/ && defined $1 && $1 ne '') {
+    } elsif ($out =~ /\bLABEL="([^"]+)"/) {
         $label = $1;
     }
 }
@@ -1523,79 +1634,88 @@ $label = "-" if (!defined($label) || $label eq '');
 return $label;
 }
 
+sub disk_smart_output {
+    my ($disk, $cache) = @_;
+    return $cache->{$disk} if exists $cache->{$disk};
+    my $cmd = "smartctl -i -A -H ".shell_quote($disk)." 2>/dev/null";
+    return $cache->{$disk} = `$cmd`;
+}
+
+sub smart_temperature {
+    my ($out) = @_;
+    return "$1 C" if $out =~ /^\s*(?:Current Drive Temperature|Temperature):\s*(-?\d+)\s+(?:Celsius|C)\b/im;
+    for my $attribute (194, 190) {
+        return "$1 C" if $out =~ /^\h*$attribute\h+(?:\S+\h+){8}(-?\d+)\b/m;
+    }
+    return '-';
+}
+
+sub smart_health {
+    my ($out) = @_;
+    return 'FAILED' if $out =~ /(?:test result|Health Status):\s+FAILED/i;
+    return 'PASSED' if $out =~ /(?:test result|Health Status):\s+(?:PASSED|OK)\b/i;
+    return 'Unknown';
+}
+
+sub smart_limits {
+    my ($warn, $crit) = @config{qw(smart_warn smart_critical)};
+    return (45, 55) unless defined $warn && defined $crit && $warn =~ /^\d{1,3}$/ &&
+        $crit =~ /^\d{1,3}$/ && $warn > 0 && $crit > $warn;
+    return ($warn, $crit);
+}
+
+sub smart_level {
+    my ($temp, $health) = @_;
+    return 'FAILED' if $health eq 'FAILED';
+    return 'UNKNOWN' unless $temp =~ /^(-?\d+)\s*C$/;
+    my $c = $1;
+    my ($warn, $crit) = smart_limits();
+    return $c >= $crit ? 'CRITICAL' : $c >= $warn ? 'WARNING' : 'OK';
+}
+
+sub ui_disk_temperature {
+    my ($temp) = @_;
+    my $level = smart_level($temp, '');
+    return 'Unavailable' if $level eq 'UNKNOWN';
+    return h($temp) if $level eq 'OK';
+    my $color = $level eq 'CRITICAL' ? '#a31919' : '#884800';
+    return "<strong style='background:#fff3dc;color:$color;padding:2px 5px'>".h($temp)." $level</strong>";
+}
+
 sub get_smart_status
 {
-my ($dev) = @_;
-return "" if ($dev =~ /mirror|raidz|draid|spare|log|cache/);
-
-my $dev_path = $dev;
-
-# Resolve label if FreeBSD
-if ($^O eq 'freebsd') { $dev_path = resolve_glabel($dev); }
-
-if ($dev !~ /^\//) {
-    $dev_path = "/dev/$dev";
-}
-
-# Resolve partition to disk
-if ($dev_path =~ m{^(/dev/nvme\d+n\d+)p\d+$}) {
-    $dev_path = $1;
-} elsif ($dev_path =~ m{^(/dev/[a-z]+\d+)p\d+$}) {
-    $dev_path = $1;
-} elsif ($dev_path =~ m{^(/dev/[a-z]+)\d+$}) {
-    $dev_path = $1;
-}
-
-return "" unless (-e $dev_path);
-
-my $smartctl = `which smartctl 2>/dev/null`;
-chomp $smartctl;
-return "" unless $smartctl;
-
-my $cmd = shell_quote($smartctl)." -H ".shell_quote($dev_path)." 2>/dev/null";
-my $out = `$cmd`;
-if ($out =~ /PASSED/) {
+my ($dev_path, $cache) = @_;
+return "" unless defined $dev_path && $dev_path ne '-' && -e $dev_path;
+my $health = smart_health(disk_smart_output($dev_path, $cache));
+if ($health eq 'PASSED') {
     return "<font color='green'>PASSED</font>";
-} elsif ($out =~ /FAILED/) {
+} elsif ($health eq 'FAILED') {
     return "<font color='red'>FAILED</font>";
 }
-return "";
+return "Unknown";
 }
 
 sub get_disk_details
 {
-my ($dev) = @_;
-return ("-", "-", "-", "-", "-") if ($dev =~ /mirror|raidz|draid|spare|log|cache|special/);
-
-my $dev_path = $dev;
-
-# Resolve label if FreeBSD
-if ($^O eq 'freebsd') { $dev_path = resolve_glabel($dev); }
-
-if ($dev_path !~ /^\//) { $dev_path = "/dev/$dev_path"; }
+my ($dev, $cache) = @_;
+my ($dev_path, $parent_disk) = disk_paths($dev);
+return ("-", "-", "-", "-", "-", "-") unless defined $dev_path;
 my $label = get_disk_label($dev, $dev_path);
-
-# Determine parent disk for Model/Serial/Temp
-my $parent_disk = $dev_path;
-if ($parent_disk =~ m{^(/dev/nvme\d+n\d+)p\d+$}) { $parent_disk = $1; }
-elsif ($parent_disk =~ m{^(/dev/[a-z]+\d+)[ps]\d+.*$}) { $parent_disk = $1; }
-elsif ($parent_disk =~ m{^(/dev/[a-z]+)\d+$}) { $parent_disk = $1; }
-
-return ("-", "-", "-", "-", $label) unless (-e $parent_disk);
+return ("-", "-", "-", "-", $label, "-") if $parent_disk =~ m{^/dev/(?:gpt|gptid|label)/} || !-e $parent_disk;
 
 my $model = "-";
 my $serial = "-";
 my $temp = "-";
 my $size = "-";
+my $smart = disk_smart_output($parent_disk, $cache);
 
 if ($^O eq 'linux') {
-    my $cmd = "lsblk -dno MODEL,SERIAL ".shell_quote($parent_disk)." 2>/dev/null";
+    my $cmd = "lsblk -P -dno MODEL,SERIAL ".shell_quote($parent_disk)." 2>/dev/null";
     my $out = `$cmd`;
     chomp $out;
-    ($model, $serial) = split(/\s+/, $out, 2);
+    ($model, $serial) = $out =~ /MODEL="([^"]*)"\s+SERIAL="([^"]*)"/;
     if (!$model) {
-         my $info_cmd = "smartctl -i ".shell_quote($parent_disk)." 2>/dev/null";
-         my $info = `$info_cmd`;
+         my $info = $smart;
          if ($info =~ /Device Model:\s+(.*)/) { $model = $1; }
          elsif ($info =~ /Model Number:\s+(.*)/) { $model = $1; }
          if ($info =~ /Serial Number:\s+(.*)/) { $serial = $1; }
@@ -1605,8 +1725,6 @@ if ($^O eq 'linux') {
     chomp $size_out;
     if ($size_out) { $size = $size_out; }
 } elsif ($^O eq 'freebsd') {
-    my $smart_cmd = "smartctl -i ".shell_quote($parent_disk)." 2>/dev/null";
-    my $smart = `$smart_cmd`;
     if ($smart =~ /Device Model:\s+(.*)/) { $model = $1; }
     elsif ($smart =~ /Model Number:\s+(.*)/) { $model = $1; }
     if ($smart =~ /Serial Number:\s+(.*)/) { $serial = $1; }
@@ -1624,21 +1742,14 @@ if ($^O eq 'linux') {
     }
 }
 
-# Get Temperature
-my $smart_a_cmd = "smartctl -A ".shell_quote($parent_disk)." 2>/dev/null";
-my $smart_a = `$smart_a_cmd`;
-if ($smart_a =~ /^(190|194)\s+\w+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\d+)/m) {
-    $temp = $2 . "C";
-} elsif ($smart_a =~ /^Temperature:\s+(\d+)\s+Celsius/m) {
-    $temp = $1 . "C";
-}
+$temp = smart_temperature($smart);
 
 $model ||= "-";
 $serial ||= "-";
 $temp ||= "-";
 $size ||= "-";
 $label ||= "-";
-return ($model, $serial, $temp, $size, $label);
+return ($model, $serial, $temp, $size, $label, $parent_disk);
 }
 
 sub get_type_description {

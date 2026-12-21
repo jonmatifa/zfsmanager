@@ -47,5 +47,27 @@ print &ui_tabs_end(1);
 
 #alerts
 print "<h3>Alerts: </h3>", get_alerts(), "";
+require './smart-monitor.pl';
+if (-f "$module_var_directory/smart-state.json") {
+	my $readings = eval { read_smart_state($module_var_directory) };
+	if (!$readings) {
+		print "<p>SMART monitoring results are unavailable.</p>";
+	} else {
+		my $updated = (stat("$module_var_directory/smart-state.json"))[9];
+		print "<p>Last SMART check &mdash; ".h(scalar localtime($updated))."</p>";
+		print "<b>SMART readings are over 15 minutes old.</b>" if time - $updated > 900;
+		for my $id (sort keys %$readings) {
+			my $r = $readings->{$id};
+			next if $r->{level} eq 'OK';
+			print "<p><b>".h($r->{level})."</b> ".h("$id ($r->{disk}) $r->{temp}, SMART $r->{health}")."</p>";
+		}
+	}
+} else {
+	print "<p>No scheduled SMART readings yet.</p>";
+}
+my $cron = smart_cron_command($config_directory, $^X, $module_name, $ENV{'MINISERV_CONFIG'});
+print '<details'.(-f "$module_var_directory/smart-state.json" ? '' : ' open').'><summary>SMART monitoring schedule</summary>';
+print '<p>In System &rarr; Scheduled Cron Jobs, run this command as root every five minutes. Replace any previous version-specific command.</p>';
+print '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;user-select:all">'.h($cron).'</pre></details>';
 
 ui_print_footer("index.cgi?xnavigation=1", $text{'index'});

@@ -19,7 +19,9 @@ if (@array) {
 	foreach $key (@array)
 	{
 		@file = split("\t", $key);
-		print ui_columns_row([ h($file[2]), h($action{@file[0]}), h($type{@file[1]}) ]);
+		my $path = h($file[2]);
+		$path .= ' &rarr; '.h($file[3]) if $file[0] eq 'R' && defined $file[3];
+		print ui_columns_row([ $path, h($action{$file[0]} || $file[0]), h($type{$file[1]} || $file[1]) ]);
 	}
 	print ui_columns_end();
 } else {

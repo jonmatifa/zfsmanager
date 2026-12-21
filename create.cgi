@@ -540,83 +540,27 @@ function validateClone(form) {
 </script>
 EOF
 	$in{'snap'} = $in{'clone'};
-} elsif ($in{'destroy_zfs'}) {
-	require_acl_permission('uzfs_destroy', 'Permission denied');
-	ui_print_header(undef, "Destroy Filesystem", "", undef, 1, 0);
-	print ui_form_start("cmd.cgi", "post", undef, "onsubmit='return validateDestroy(this)'");
-	print ui_csrf_hidden();
-	print ui_table_start('Destroy Filesystem', 'width=100%', '6');
-	print "<tr><td colspan='2'>";
-	print "<b>Filesystem:</b> ".h($in{'destroy_zfs'})."<br /><br />";
-	print "<b>Options</b><br />";
-	print ui_checkbox("force", "-r", "Destroy all child dependencies (recursive).")."<br />";
-	if ($^O eq 'freebsd') {
-		print ui_checkbox("force_unmount", "-f", "Force unmount even if busy (FreeBSD).")."<br />";
+} elsif ($in{'destroy_zfs'} || $in{'destroy_pool'}) {
+	my $pool = $in{'destroy_pool'} ? 1 : 0;
+	my $target = $pool ? $in{'destroy_pool'} : $in{'destroy_zfs'};
+	require_acl_permission($pool ? 'upool_destroy' : 'uzfs_destroy', 'Permission denied');
+	ui_print_header(undef, $pool ? "Destroy Pool" : "Destroy Dataset", "", undef, 1, 0);
+	print ui_form_start("cmd.cgi", "post"), ui_csrf_hidden();
+	print ui_hidden('cmd', $pool ? 'pooldestroy' : 'zfsdestroy');
+	print ui_hidden($pool ? 'pool' : 'zfs', $target);
+	print "<h3>".h($target)."</h3>";
+	if ($pool) {
+		print ui_checkbox("force", "-f", "Force unmount active datasets.")."<br />";
+	} else {
+		if ($config{'snap_destroy'} eq '1' && has_acl_permission('usnap_destroy')) {
+			print ui_checkbox("force", "-r", "Include child datasets and snapshots.")."<br />";
+		}
+		if ($^O eq 'freebsd') {
+			print ui_checkbox("force_unmount", "-f", "Force unmount even if busy.")."<br />";
+		}
 	}
-	print "<br /><b>$text{'cmd_affect'} </b><br />";
-	ui_zfs_list('-r '.$in{'destroy_zfs'});
-	ui_list_snapshots('-r '.$in{'destroy_zfs'});
-	print "<br /><b>Confirmation</b><br />";
-	print $text{'cmd_warning'}."<br />";
-	print ui_checkbox('confirm', 'yes', $text{'cmd_understand'}, undef )."<br /><br />";
-	print ui_submit($text{'continue'});
-	print "</td></tr>";
-	print ui_hidden('cmd', 'zfsdestroy');
-	print ui_hidden('zfs', $in{'destroy_zfs'});
-	print ui_table_end();
-	print ui_form_end();
-	print <<EOF;
-<script type="text/javascript">
-function validateDestroy(form) {
-	if (!form.confirm.checked) {
-		alert("Please confirm you understand the consequences.");
-		return false;
-	}
-	return true;
-}
-</script>
-EOF
-	@footer = ("status.cgi?zfs=".u($in{'destroy_zfs'})."&xnavigation=1", h($in{'destroy_zfs'}));
-} elsif ($in{'destroy_pool'}) {
-	require_acl_permission('upool_destroy', 'Permission denied');
-	ui_print_header(undef, "Destroy Pool", "", undef, 1, 0);
-	print ui_form_start("cmd.cgi", "post", undef, "onsubmit='return validateDestroy(this)'");
-	print ui_csrf_hidden();
-	print ui_table_start('Destroy Pool', 'width=100%', '6');
-	print "<tr>";
-	print "<td valign='top' width='45%'>";
-	print "<b>Pool:</b> ".h($in{'destroy_pool'})."<br /><br />";
-	print "<b>Options</b><br />";
-	print ui_checkbox("force", "-f", "Force unmount any active datasets.")."<br />";
-	print "<br />";
-	print "<b>Confirmation</b><br />";
-	print $text{'cmd_warning'}."<br />";
-	print ui_checkbox('confirm', 'yes', $text{'cmd_understand'}, undef ), "<br />";
-	print "<br />";
-	print ui_submit($text{'continue'});
-	print "</td>";
-	print "<td valign='top' width='55%'>";
-	print "<b>$text{'cmd_affect'} </b><br />";
-	ui_zfs_list('-r '.$in{'destroy_pool'});
-	ui_list_snapshots('-r '.$in{'destroy_pool'});
-	print "</td>";
-	print "</tr>";
-	print ui_hidden('cmd', 'pooldestroy');
-	print ui_hidden('pool', $in{'destroy_pool'});
-	print ui_table_end();
-	print ui_form_end();
-	print <<EOF;
-<script type="text/javascript">
-function validateDestroy(form) {
-	if (!form.confirm.checked) {
-		alert("Please confirm you understand the consequences.");
-		return false;
-	}
-	return true;
-}
-</script>
-EOF
-	@footer = ("status.cgi?pool=".u($in{'destroy_pool'})."&xnavigation=1", h($in{'destroy_pool'}));
+	print ui_submit('Preview deletion'), ui_form_end();
+	@footer = ('status.cgi?'.($pool ? 'pool' : 'zfs').'='.u($target).'&xnavigation=1', h($target));
 } elsif ($in{'rename'}) {
 	require_acl_permission('uzfs_properties', 'Permission denied');
 	ui_print_header(undef, "Rename", "", undef, 1, 0);
@@ -698,8 +642,8 @@ EOF
 	print ui_columns_start([ "Snapshot", "Used", "Refer" ]);
 	foreach $key (sort(keys %snapshot)) 
 	{
-		if (index($key, $in{'zfs'}."@") == 0 ) {
-			my $link = "<a href='snapshot.cgi?snap=".u($key)."&xnavigation=1'>".h($key)."</a>";
+		if (index($snapshot{$key}{name}, $in{'zfs'}."@") == 0 ) {
+			my $link = "<a href='status.cgi?snap=".u($snapshot{$key}{name})."&xnavigation=1'>".h($snapshot{$key}{name})."</a>";
 			print ui_columns_row([$link, h($snapshot{$key}{used}), h($snapshot{$key}{refer}) ]);
 		}
 	}

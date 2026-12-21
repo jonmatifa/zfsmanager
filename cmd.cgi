@@ -14,7 +14,7 @@ if (!$in{'cmd'}) {
 my %allowed_cmd = map { $_ => 1 } qw(
 	setzfs setpool snapshot send createzfs clone rename createzpool
 	vdev promote scrub upgrade export import zfsact zfsdestroy
-	snpdestroy pooldestroy multisnap replace
+	snpdestroy pooldestroy multisnap replace rollback
 );
 my %vdev_actions = map { $_ => 1 } qw(offline online remove detach clear);
 my %zfs_actions = map { $_ => 1 } qw(mount unmount load-key);
@@ -39,6 +39,7 @@ my %cmd_acl = (
 	'pooldestroy'=> 'upool_destroy',
 	'multisnap'  => 'usnap_destroy',
 	'replace'    => 'upool_properties',
+	'rollback'   => 'urollback',
 );
 
 if (!$in{'cmd'} || !$allowed_cmd{$in{'cmd'}}) {
@@ -46,6 +47,14 @@ if (!$in{'cmd'} || !$allowed_cmd{$in{'cmd'}}) {
 }
 require_post_csrf("Command execution");
 require_acl_permission($cmd_acl{$in{'cmd'}}, "Access denied for command: ".$in{'cmd'});
+my $setting = $cmd_acl{$in{'cmd'}};
+$setting =~ s/^u//;
+$setting = 'snap_properties' if $in{'cmd'} eq 'snapshot' || $in{'cmd'} eq 'send';
+if ($in{'cmd'} eq 'rollback') {
+	error("Rollback is disabled or not permitted") unless can_rollback();
+} else {
+	error("Command disabled in module configuration") unless $config{$setting} eq '1';
+}
 
 if ($in{'pool'} && !is_valid_pool_name($in{'pool'})) { error($text{'error_invalid_pool'} || "Invalid pool name"); }
 if ($in{'zfs'} && !is_valid_zfs_name($in{'zfs'})) { error($text{'error_invalid_zfs'} || "Invalid filesystem name"); }
@@ -98,7 +107,7 @@ if ($in{'cmd'} eq 'replace' && (!$in{'pool'} || !$in{'vdev'})) { error("Missing 
 
 ui_print_header(undef, $text{'cmd_title'}, "", undef, 1, 0);
 
-if ($text{$in{'cmd'}."_desc"}) { 
+if ($in{'cmd'} ne 'rollback' && $text{$in{'cmd'}."_desc"}) { 
 	print ui_table_start($text{$in{'cmd'}."_cmd"}, "width=100%", "10", ['align=left'] );
 	print ui_table_row($text{'cmd_dscpt'}, $text{$in{'cmd'}."_desc"});
 	print ui_table_end();
@@ -141,22 +150,21 @@ elsif ($in{'cmd'} eq "send") {
 		my $newfile = $in{'snap'} =~ s![/@]!_!gr;
 		print "<b>$text{'destination'} </b>".ui_filebox('dest', $config{'last_send'}, 35, undef, undef, undef, 1)."<br />";
 		print "<b>$text{'filename'} </b>".ui_textbox('file', $newfile.'.gz', 50)."<br />";
+		print "<p>The compressed stream will be verified before publication. Existing files are never overwritten.</p>";
 				print "<input type='submit' name='continue_btn' id='continue_btn' value=\"".quote_escape($text{'continue'})."\">";
                 print ui_form_end();
 	} else { 
-		$in{'confirm'} = "yes";
-		my $snap = $in{'snap'};
-		my $dest = $in{'dest'};
-		my $file = $in{'file'};
-		my $target_path = $dest."/".$file;
-		my $q_target = quote_path($target_path);
-		my $cmd = "zfs send ".shell_quote($snap)." | gzip > ".$q_target;
-		ui_cmd($in{'snap'}, $cmd);
-		$config{'last_send'} = $in{'dest'};
-		save_module_config();
-		my $list_cmd = "ls -al ".$q_target." 2>&1";
-		my $listing = `$list_cmd`;
-		print "<pre>".h($listing)."</pre>";
+		my ($path, $size, $hash) = eval {
+			require './snapshot-backup.pl';
+			backup_snapshot(@in{qw(snap dest file)});
+		};
+		if ($@) {
+			print "<b>Backup failed</b><pre>".h($@)."</pre>";
+		} else {
+			$config{'last_send'} = $in{'dest'};
+			save_module_config();
+			print "<b>Backup verified</b><pre>".h($path)." (".h(to_iec($size)).")\nSHA-256 of uncompressed stream: ".h($hash)."</pre>";
+		}
 	}
 }
 elsif ($in{'cmd'} eq "createzfs")  {
@@ -380,11 +388,18 @@ elsif ($in{'cmd'} eq "scrub") {
 	ui_cmd($in{'pool'}, $cmd);
 }
 elsif ($in{'cmd'} eq "upgrade") {
-	print "<p>".$text{'zpool_upgrade_msg'}."</p>";
 	print ui_table_end();
 	$cmd_table_open = 0;
-	my $cmd = "zpool upgrade ".shell_quote($in{'pool'});
-	ui_cmd($in{'pool'}, $cmd);
+	my $pool = $in{'pool'};
+	error("Invalid pool name") unless $pool =~ /\A[A-Za-z][A-Za-z0-9_.-]*\z/;
+	my %properties = zpool_get($pool, 'all');
+	my %status = zpool_status($pool);
+	my $upgrade = pool_upgrade_info($pool, $properties{$pool}, $status{0});
+	print '<p>'.h($upgrade->{message}).'</p>';
+	if ($upgrade->{available}) {
+		print "<p>".$text{'zpool_upgrade_msg'}."</p>";
+		ui_cmd($pool, "zpool upgrade ".shell_quote($pool));
+	}
 }
 elsif ($in{'cmd'} eq "export") {
 	print ui_table_end();
@@ -446,144 +461,18 @@ elsif ($in{'cmd'} eq "zfsact")  {
 	my $cmd = "zfs ".shell_quote($in{'action'})." ".shell_quote($in{'zfs'});
 	ui_cmd("$in{'action'} $in{'zfs'}", $cmd);
 }
-elsif ($in{'cmd'} eq "zfsdestroy")  {
-	my $q_force = ($in{'force'} && $in{'force'} =~ /-r/) ? "-r " : "";
-	my $q_force_unmount = ($in{'force_unmount'} && $in{'force_unmount'} =~ /-f/) ? "-f " : "";
-	my $cmd = "zfs destroy $q_force_unmount$q_force".shell_quote($in{'zfs'});
-	ui_cmd($in{'zfs'}, $cmd, 60);
-	@footer = ("index.cgi?mode=zfs&xnavigation=1", $text{'zfs_return'});
-}
-elsif ($in{'cmd'} eq "snpdestroy")  {
-	# On FreeBSD, destroy snapshots with -R to remove dependent clones
-	my $freebsd = ($^O eq 'freebsd') ? 1 : 0;
-	my $recurse_flag = $freebsd ? '-R ' : '';
-	my $q_force = ($in{'force'} && $in{'force'} =~ /-r/) ? "-r " : "";
-	my $cmd = "zfs destroy ${recurse_flag}$q_force".shell_quote($in{'snapshot'});
-	if ($in{'confirm'} ne 'yes')
-	{
-		print $text{'cmd_destroy'}." ".h($in{'snapshot'})."...<br />";
-		print "<i># ".h($cmd)."</i><br /><br />\n";
-		print ui_form_start('cmd.cgi', 'post');
-		print ui_csrf_hidden();
-		print ui_hidden('cmd', 'snpdestroy');
-		print ui_hidden('snapshot', $in{'snapshot'});
-		print ui_hidden('submitted', '1');
-		print "<b>$text{'cmd_affect'} </b><br />";
-		ui_list_snapshots('-r '.$in{'snapshot'});
-		if (($config{'zfs_destroy'} =~ /1/) && ($config{'snap_destroy'} =~ /1/)) { print ui_checkbox('force', '-r', 'Click to destroy all child dependencies (recursive)', undef ), "<br />"; }
-		print "<h3>$text{'cmd_warning'}</h3>";
-		print ui_checkbox('confirm', 'yes', $text{'cmd_understand'}, undef );
-		if ($in{'submitted'} && $in{'confirm'} ne 'yes') { print " <font color='red'> -- $text{'cmd_checkbox'}</font>"; }
-		print "<br /><br />";
-		print ui_submit($text{'continue'}, 'continue_btn');
-		print ui_form_end();
-
-	} else {
-		ui_cmd($in{'snapshot'}, $cmd, 60);
-	}
-	%parent = find_parent($in{'snapshot'});
-	@footer = ("status.cgi?zfs=".u($parent{'filesystem'})."&xnavigation=1", h($parent{'filesystem'}));
-}
-elsif ($in{'cmd'} eq "pooldestroy")  {
-	my $q_force = ($in{'force'} && $in{'force'} =~ /-f/) ? "-f " : "";
-	my $q_pool = shell_quote($in{'pool'});
-	my $cmd = "zpool destroy $q_force$q_pool";
+elsif ($in{'cmd'} =~ /^(?:zfsdestroy|pooldestroy|snpdestroy|multisnap|rollback)$/) {
 	print ui_table_end();
 	$cmd_table_open = 0;
-	ui_cmd($in{'pool'}, $cmd, 60);
-	@footer = ("index.cgi?mode=pools&xnavigation=1", $text{'index_return'});
-}
-elsif ($in{'cmd'} eq "multisnap")  {
-	%snapshot = ();
-	my @select = ();
-	my %seen = ();
-	foreach my $chunk (split(/\0/, ($in{'select'} || ''))) {
-		foreach my $entry (split(/;/, $chunk)) {
-			$entry =~ s/^\s+|\s+$//g;
-			next if ($entry eq '');
-			next if ($seen{$entry}++);
-			push(@select, $entry);
-		}
-	}
-	if (!@select) {
-		error("Invalid snapshot entry in selection");
-	}
-	my $select_payload = join(";", @select);
-	$select_payload .= ";" if ($select_payload ne "");
-	print "<h2>$text{'destroy'}</h2>";
-	print $text{'cmd_multisnap'}." <br />";
-	my %results = ();
-	print ui_columns_start([ "Snapshot", "Used", "Refer" ]);
-	foreach my $key (@select)
-	{
-		if (!is_valid_zfs_name($key) || index($key, '@') == -1) {
-			error("Invalid snapshot entry in selection");
-		}
-		my %snapshot = list_snapshots($key);
-		if (!%snapshot) {
-			error("Invalid snapshot entry in selection");
-		}
-		print ui_columns_row([ h($key), h($snapshot{'00000'}{used}), h($snapshot{'00000'}{refer}) ]);
-		#print Dumper(\%snapshot);
-		# On FreeBSD, include -R to destroy snapshots with dependent clones
-		my $freebsd = ($^O eq 'freebsd') ? 1 : 0;
-		my $recurse_flag = $freebsd ? '-R ' : '';
-		$results{$key} = "zfs destroy ${recurse_flag}".shell_quote($key); 
-	}
-	print ui_columns_end();
-	if (!$in{'confirm'})
-	{
-		print ui_form_start('cmd.cgi', 'post');
-		print ui_csrf_hidden();
-		print ui_hidden('cmd', 'multisnap');
-		print ui_hidden('select', $select_payload);
-		print "<h2>$text{'cmd_issue'}</h2>";
-		foreach my $key (keys %results)
-		{
-			print h($results{$key}), "<br />";
-		}	
-		print "<h3>$text{'cmd_warning'}</h3>";
-		print ui_checkbox('confirm', 'yes', $text{'cmd_understand'}, undef );
-		print ui_hidden('submitted', '1');
-		if ($in{'submitted'} && $in{'confirm'} ne 'yes') { print " <font color='red'> -- $text{'cmd_checkbox'}</font>"; }
-		print "<br /><br />";
-		print ui_submit($text{'continue'}, 'continue_btn'), " ";
-		print "<input type='button' name='cancel_btn' id='cancel_btn' value='Cancel' onclick=\"window.location.href='index.cgi?mode=snapshot&xnavigation=1'; return false;\">";
-		print ui_form_end();
-	} else {
-		print "<h2>$text{'cmd_results'}</h2>";
-		foreach my $key (keys %results)
-		{
-		my @result = (`$results{$key} 2>&1`);
-			if (($result[1] eq undef))
-			{
-				print h($results{$key}), "<br />";
-				print "$text{'cmd_success'} <br />";
-			} else
-			{
-				print h($results{$key}), "<br />";
-				print "$text{'cmd_error'} ", h($result[0]), "<br />";
-			}
-		}
-	}
-	@footer = ('index.cgi?xnavigation=1', $text{'index_return'});
+	require './operation-preview.pl';
+	@footer = preview_or_execute();
 }
 elsif ($in{'cmd'} eq "replace") {
-	#$in{'confirm'} = "yes";
-	if ($in{'new'}) {
-		my $cmd =  ($config{'pool_properties'} =~ /1/) ? "zpool replace ".shell_quote($in{'pool'})." ".shell_quote($in{'vdev'})." ".shell_quote($in{'new'}): undef;
-		print ui_hidden("new", $in{'new'});
-		ui_cmd("replace $in{'vdev'} on $in{'pool'} with $in{'new'}", $cmd);
-	} else {
-		print "Replace ".h($in{'vdev'})." on ".h($in{'pool'}).": <br />";
-		print ui_form_start('cmd.cgi', 'post');
-		print ui_csrf_hidden();
-		print ui_hidden("cmd", 'replace');
-		print ui_hidden("vdev", $in{'vdev'});
-		print ui_hidden("pool", $in{'pool'});
-		print "New device: ".ui_filebox("new", "/dev/disk/by-id/")." ".ui_submit('Select');
-		print ui_form_end();
-	}
+	print ui_table_end();
+	$cmd_table_open = 0;
+	require './replace-device.pl';
+	preview_or_replace_device();
+	@footer = ('status.cgi?pool='.u($in{'pool'}).'&xnavigation=1', h($in{'pool'}));
 }
 
 print ui_table_end() if $cmd_table_open;

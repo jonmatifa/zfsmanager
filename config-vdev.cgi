@@ -10,32 +10,42 @@ if (!is_valid_dev_index($in{'dev'})) { error("Invalid device index"); }
 
 ui_print_header(undef, $text{'vdev_title'}, "", undef, 1, 1);
 
-my %status = zpool_status($in{'pool'});
+my $output = pool_status_output($in{'pool'});
+my %status = zpool_status($in{'pool'}, $output);
 if (!defined $status{$in{'dev'}}{name}) { error("Unknown device index"); }
-my (undef, undef, undef, undef, $label) = get_disk_details($status{$in{'dev'}}{name});
+if (defined $in{'expected'} && $in{'expected'} ne $status{$in{'dev'}}{name}) {
+	error("The device list has changed. Reopen the pool and select the device again.");
+}
+my %smart_cache;
+my ($model, $serial, $temp, $size, $label, $disk) = get_disk_details($status{$in{'dev'}}{name}, \%smart_cache);
 $label = '-' if (!defined($label) || $label eq '');
 
-print ui_columns_start([ "Virtual Device", "Label", "State", "Read", "Write", "Cksum" ]);
-print ui_columns_row([h($status{$in{'dev'}}{name}), h($label), h($status{$in{'dev'}}{state}), h($status{$in{'dev'}}{read}), h($status{$in{'dev'}}{write}), h($status{$in{'dev'}}{cksum})]);
+print ui_columns_start([ "Virtual Device", "Device Path", "Label", "State", "Read", "Write", "Cksum" ]);
+print ui_columns_row([h($status{$in{'dev'}}{name}), h($disk), h($label), h($status{$in{'dev'}}{state}), h($status{$in{'dev'}}{read}), h($status{$in{'dev'}}{write}), h($status{$in{'dev'}}{cksum})]);
 print ui_columns_end();
+if ($disk ne '-') {
+	print ui_columns_start(['Model', 'Serial', 'Capacity', 'Temperature', 'SMART']);
+	print ui_columns_row([h($model), h($serial), h($size), ui_disk_temperature($temp), get_smart_status($disk, \%smart_cache)]);
+	print ui_columns_end();
+}
 
 $parent = $status{$in{'dev'}}{parent};
 if ($status{$in{'dev'}}{parent} =~ 'pool') 
 {
 } else {
 	print ui_columns_start([ "Parent", "State", "Read", "Write", "Cksum" ]);
-	print ui_columns_row(["<a href='config-vdev.cgi?pool=".u($in{'pool'})."&dev=".$status{$in{'dev'}}{parent}."'>".h($status{$parent}{name})."</a>", h($status{$parent}{state}), h($status{$parent}{read}), h($status{$parent}{write}), h($status{$parent}{cksum})]);
+	print ui_columns_row(["<a href='config-vdev.cgi?pool=".u($in{'pool'})."&dev=$parent&expected=".u($status{$parent}{name})."'>".h($status{$parent}{name})."</a>", h($status{$parent}{state}), h($status{$parent}{read}), h($status{$parent}{write}), h($status{$parent}{cksum})]);
 	print ui_columns_end();
 }
-ui_zpool_list($in{'pool'});
-if (($status{$in{'dev'}}{name} =~ "cache") || ($status{$in{'dev'}}{name} =~ "logs") || ($status{$in{'dev'}}{name} =~ "spare") || ($status{$in{'dev'}}{name} =~ /mirror/) || ($status{$in{'dev'}}{name} =~ /raidz/))
+ui_zpool_list($in{'pool'}, undef, $output);
+if (is_vdev_group($status{$in{'dev'}}{name}))
 {
 print "Children: ";
 	foreach $key (sort(keys %status))
 	{
 		if (defined $status{$key}{parent} && $status{$key}{parent} eq $in{'dev'}) 
 		{
-			print "<a href='config-vdev.cgi?pool=".u($in{pool})."&dev=$key'>".h($status{$key}{name})."</a>  ";
+			print "<a href='config-vdev.cgi?pool=".u($in{pool})."&dev=$key&expected=".u($status{$key}{name})."'>".h($status{$key}{name})."</a>  ";
 		}
 	}
 } elsif (($config{'pool_properties'} =~ /1/) && $can_pool_props) {
