@@ -1,6 +1,6 @@
 desc=ZFS Manager
 name=ZFSmanager
-version=0.31
+version=0.32
 longdesc_en=ZFS administration utility for webmin
 category=hardware
 os_support=*-linux freebsd solaris
