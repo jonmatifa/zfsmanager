@@ -56,8 +56,7 @@ if (-f "$module_var_directory/smart-state.json") {
 		my $updated = (stat("$module_var_directory/smart-state.json"))[9];
 		my $now = time;
 		my $schedule = `crontab -u root -l 2>/dev/null`;
-		my $next = $? == 0 ? next_smart_check($schedule, $now) : undef;
-		print ui_smart_summary($readings, $updated, $now, $next);
+		print ui_smart_summary($readings, $updated, $now, $? == 0 ? $schedule : '');
 	}
 } else {
 	print "<p>No scheduled SMART readings yet.</p>";

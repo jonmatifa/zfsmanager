@@ -147,10 +147,14 @@ sub next_smart_check {
 }
 
 sub ui_smart_summary {
-    my ($rows, $updated, $now, $next) = @_;
+    my ($rows, $updated, $now, $schedule) = @_;
+    my $next = next_smart_check($schedule // '', $now);
+    my $due = $next && $updated ? next_smart_check($schedule, $updated) : undef;
     my $summary = smart_summary($rows);
     my ($total, $healthy, $measured) = @$summary{qw(total healthy measured)};
-    my $stale = !$updated || $now - $updated > 900 || $updated > $now + 60;
+    # Anchor the deadline to the first run after the reading, even if later runs were missed.
+    my $stale = !$updated || $updated > $now + 60 ||
+                (defined $due ? $now >= $due + 5 * 60 : $now - $updated > 15 * 60);
     my $status = !$total ? 'No disks reported' : $stale ? 'SMART readings stale' :
                  !$next ? 'Recent SMART readings' : 'SMART monitoring active';
     my $color = $stale || !$total || !$next ? '#b67508' : '#198754';
