@@ -54,18 +54,15 @@ if (-f "$module_var_directory/smart-state.json") {
 		print "<p>SMART monitoring results are unavailable.</p>";
 	} else {
 		my $updated = (stat("$module_var_directory/smart-state.json"))[9];
-		print "<p>Last SMART check &mdash; ".h(scalar localtime($updated))."</p>";
-		print "<b>SMART readings are over 15 minutes old.</b>" if time - $updated > 900;
-		for my $id (sort keys %$readings) {
-			my $r = $readings->{$id};
-			next if $r->{level} eq 'OK';
-			print "<p><b>".h($r->{level})."</b> ".h("$id ($r->{disk}) $r->{temp}, SMART $r->{health}")."</p>";
-		}
+		my $now = time;
+		my $schedule = `crontab -u root -l 2>/dev/null`;
+		my $next = $? == 0 ? next_smart_check($schedule, $now) : undef;
+		print ui_smart_summary($readings, $updated, $now, $next);
 	}
 } else {
 	print "<p>No scheduled SMART readings yet.</p>";
 }
-my $cron = smart_cron_command($config_directory, $^X, $module_name, $ENV{'MINISERV_CONFIG'});
+my $cron = smart_cron_command($config_directory, $^X, $module_name, $ENV{'MINISERV_CONFIG'}, $var_directory);
 print '<details'.(-f "$module_var_directory/smart-state.json" ? '' : ' open').'><summary>SMART monitoring schedule</summary>';
 print '<p>In System &rarr; Scheduled Cron Jobs, run this command as root every five minutes. Replace any previous version-specific command.</p>';
 print '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;user-select:all">'.h($cron).'</pre></details>';
